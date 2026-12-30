@@ -25,6 +25,8 @@
 #include "network/protocols/connect_to_peer.hpp"
 #include "network/protocol_manager.hpp"
 
+#include <vector>
+
 void RegisterServerRequest::afterOperation()
 {
     Online::XMLRequest::afterOperation();
@@ -34,29 +36,39 @@ void RegisterServerRequest::afterOperation()
     if (!sl)
         return;
 
-    if (result->get("success", &rec_success) && rec_success == "yes")
+    // Whether CREATE succeeded, timed out, or found an existing server,
+    // a fresh POLL must establish whether another CREATE is necessary.
+    sl->setOnlineServerMissing(false);
+    m_success = false;
+    if (!hadDownloadError() && result &&
+        result->get("success", &rec_success) && rec_success == "yes")
     {
         const XMLNode* server = result->getNode("server");
-        assert(server);
-        const XMLNode* server_info = server->getNode("server-info");
-        assert(server_info);
+        const XMLNode* server_info = server ? server->getNode("server-info") : nullptr;
         unsigned server_id_online = 0;
-        server_info->get("id", &server_id_online);
-        assert(server_id_online != 0);
         bool is_official = false;
-        server_info->get("official", &is_official);
-        if (!is_official && ServerConfig::m_ranked)
+        if (server_info && server_info->get("id", &server_id_online) &&
+            server_id_online != 0 &&
+            (!ServerConfig::m_ranked || server_info->get("official", &is_official)))
         {
-            Log::fatal("RegisterServerRequest",
-                "You don't have permission to host a ranked server.");
+            if (!is_official && ServerConfig::m_ranked)
+            {
+                Log::fatal("RegisterServerRequest",
+                    "You don't have permission to host a ranked server.");
+            }
+            Log::info("RegisterServerRequest", "Server %d is now online.", server_id_online);
+            sl->setServerOnlineId(server_id_online);
+            sl->resetSuccessPollTime();
+            m_success = true;
+            return;
         }
-        Log::info("RegisterServerRequest", "Server %d is now online.", server_id_online);
-        sl->setServerOnlineId(server_id_online);
-        sl->resetSuccessPollTime();
-        return;
+        Log::error("RegisterServerRequest", "Incomplete server registration response.");
     }
-    Log::error("RegisterServerRequest", "%s", 
+    else
+    {
+        Log::error("RegisterServerRequest", "%s",
             StringUtils::wideToUtf8(getInfo()).c_str());
+    }
 
     // Exit now if failed to register to stk addons for first time
     if (m_first_time)
@@ -70,13 +82,15 @@ void UnregisterServerRequest::afterOperation()
     const XMLNode* result = getXMLData();
     std::string rec_success;
 
-    if (result->get("success", &rec_success) &&
-        rec_success == "yes")
+    m_success = false;
+    if (!hadDownloadError() && result &&
+        result->get("success", &rec_success) && rec_success == "yes")
     {
         // Clear the server online for next register
         // For grand prix server
         if (auto sl = m_server_lobby.lock())
             sl->setServerOnlineId(0);
+        m_success = true;
         return;
     }
     Log::error("UnregisterServerRequest", "%s",
@@ -90,59 +104,97 @@ void PollServerRequest::afterOperation()
     const XMLNode* result = getXMLData();
     std::string success;
 
-    if (!result->get("success", &success) || success != "yes")
+    auto sl = m_server_lobby.lock();
+    m_success = false;
+    if (hadDownloadError() || !result ||
+        !result->get("success", &success) || success != "yes")
     {
+        const std::string info = StringUtils::wideToUtf8(getInfo());
+        // A transport error alone says nothing about the registration.
+        if (sl)
+            sl->setOnlineServerMissing(!hadDownloadError() && result &&
+                !success.empty() && info == "Server id is not found.");
         Log::error("PollServerRequest", "Poll server request failed: %s",
-            StringUtils::wideToUtf8(getInfo()).c_str());
+            info.c_str());
         return;
     }
 
-    // Now start a ConnectToPeer protocol for each connection request
-    const XMLNode * users_xml = result->getNode("users");
-    std::map<uint32_t, KeyData> keys;
-    auto sl = m_server_lobby.lock();
     if (!sl)
         return;
-    sl->resetSuccessPollTime();
-    if (!sl->isWaitingForStartGame() &&
-        sl->isLegacyGPMode())
+    sl->setOnlineServerMissing(false);
+
+    const XMLNode* users_xml = result->getNode("users");
+    if (!users_xml)
     {
-        sl->replaceKeys(keys);
+        Log::error("PollServerRequest", "Incomplete poll response: missing users.");
         return;
     }
 
-    sl->removeExpiredPeerConnection();
+    std::map<uint32_t, KeyData> keys;
+    if (!sl->isWaitingForStartGame() && sl->isLegacyGPMode())
+    {
+        sl->resetSuccessPollTime();
+        sl->replaceKeys(keys);
+        m_success = true;
+        return;
+    }
+
+    // Validate the entire reply before updating keys or initiating connections.
+    std::vector<SocketAddress> peer_addresses;
+    const bool firewalled = ServerConfig::m_firewalled_server;
     for (unsigned int i = 0; i < users_xml->getNumNodes(); i++)
     {
-        uint32_t addr, id;
-        uint16_t port;
+        uint32_t addr = 0, id = 0;
+        uint16_t port = 0;
         std::string ipv6;
         const XMLNode* node = users_xml->getNode(i);
-        node->get("ip", &addr);
-        node->get("ipv6", &ipv6);
-        node->get("port", &port);
-        node->get("id", &id);
-        node->get("aes-key", &keys[id].m_aes_key);
-        node->get("aes-iv", &keys[id].m_aes_iv);
-        node->get("username", &keys[id].m_name);
-        node->get("country-code", &keys[id].m_country_code);
-        keys[id].m_tried = false;
-        if (ServerConfig::m_firewalled_server)
+        if (!node || !node->get("id", &id) || id == 0)
         {
+            Log::error("PollServerRequest", "Incomplete poll response: invalid user id.");
+            return;
+        }
+        KeyData& key = keys[id];
+        if (!node->get("aes-key", &key.m_aes_key) || key.m_aes_key.empty() ||
+            !node->get("aes-iv", &key.m_aes_iv) || key.m_aes_iv.empty())
+        {
+            Log::error("PollServerRequest", "Incomplete poll response: missing connection keys.");
+            return;
+        }
+        node->get("username", &key.m_name);
+        node->get("country-code", &key.m_country_code);
+        key.m_tried = false;
+        if (firewalled)
+        {
+            node->get("ip", &addr);
+            node->get("ipv6", &ipv6);
+            if (!node->get("port", &port) || port == 0 ||
+                (addr == 0 && ipv6.empty()))
+            {
+                Log::error("PollServerRequest", "Incomplete poll response: invalid peer address.");
+                return;
+            }
             SocketAddress peer_addr(addr, port);
             if (!ipv6.empty())
                 peer_addr.init(ipv6, port);
             peer_addr.convertForIPv6Socket(isIPv6Socket());
-            std::string peer_addr_str = peer_addr.toString();
-            if (sl->hasPendingPeerConnection(peer_addr_str))
-                continue;
-
-            auto ctp = std::make_shared<ConnectToPeer>(peer_addr);
-            if (auto pm = m_protocol_manager.lock())
-                pm->requestStart(ctp);
-            sl->addPeerConnection(peer_addr_str);
+            peer_addresses.push_back(peer_addr);
         }
     }
+
+    sl->resetSuccessPollTime();
+    sl->removeExpiredPeerConnection();
+    for (const SocketAddress& peer_addr : peer_addresses)
+    {
+        std::string peer_addr_str = peer_addr.toString();
+        if (sl->hasPendingPeerConnection(peer_addr_str))
+            continue;
+
+        auto ctp = std::make_shared<ConnectToPeer>(peer_addr);
+        if (auto pm = m_protocol_manager.lock())
+            pm->requestStart(ctp);
+        sl->addPeerConnection(peer_addr_str);
+    }
+    m_success = true;
     sl->replaceKeys(keys);
 }   // PollServerRequest::afterOperation
 // ========================================================================

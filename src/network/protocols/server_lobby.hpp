@@ -134,6 +134,10 @@ private:
         std::owner_less<std::weak_ptr<STKPeer> > > m_peers_ready;
 
     std::weak_ptr<Online::Request> m_server_registering;
+    std::weak_ptr<Online::Request> m_server_polling;
+    // Written by the HTTP thread, read by the protocol thread.
+    std::atomic<bool> m_online_server_missing;
+    uint64_t m_last_poll_time;
 
     /** Timeout counter for various state. */
     std::atomic<int64_t> m_timeout;
@@ -389,6 +393,8 @@ public:
     void setServerOnlineId(uint32_t id)       { m_server_id_online.store(id); }
     void resetSuccessPollTime()
                   { m_last_success_poll_time.store(StkTime::getMonoTimeMs()); }
+    void setOnlineServerMissing(bool missing)
+                                  { m_online_server_missing.store(missing); }
     void doErrorLeave()                         { m_state.store(ERROR_LEAVE); }
 
     bool hasPendingPeerConnection(const std::string& peer_addr_str) const

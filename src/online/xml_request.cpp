@@ -67,7 +67,7 @@ namespace Online
 
         m_success = false;
         std::string rec_success;
-        if (m_xml_data->get("success", &rec_success))
+        if (m_xml_data && m_xml_data->get("success", &rec_success))
         {
             m_success = (rec_success == "yes");
             m_xml_data->get("info", &m_info);

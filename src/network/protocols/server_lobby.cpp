@@ -230,6 +230,8 @@ ServerLobby::ServerLobby() : LobbyProtocol()
     m_rs_state.store(RS_NONE);
     m_last_success_poll_time.store(StkTime::getMonoTimeMs() + 30000);
     m_last_unsuccess_poll_time = StkTime::getMonoTimeMs();
+    m_last_poll_time = 0;
+    m_online_server_missing.store(false);
     m_server_owner_id.store(-1);
     m_registered_for_once_only = false;
     setHandleDisconnections(true);
@@ -641,6 +643,22 @@ void ServerLobby::asynchronousUpdate()
     if (getSettings()->isRanked() && m_state.load() == WAITING_FOR_START_GAME)
         m_ranking->cleanup();
 
+    // Recover only after an authoritative "server not found" poll response.
+    // Do not queue CREATE behind another POLL or CREATE.
+    if (m_server_id_online.load() != 0 &&
+        !getSettings()->isLegacyGPMode() &&
+        m_state.load() >= WAITING_FOR_START_GAME &&
+        m_state.load() <= RESULT_DISPLAY &&
+        m_server_registering.expired() && m_server_polling.expired() &&
+        m_online_server_missing.load() &&
+        StkTime::getMonoTimeMs() >= m_last_unsuccess_poll_time)
+    {
+        Log::warn("ServerLobby", "Trying auto server recovery.");
+        // Rate limit CREATE without preventing verification by POLL.
+        m_last_unsuccess_poll_time = StkTime::getMonoTimeMs() + 10000;
+        registerServer(false/*first_time*/);
+    }
+
     if (!getSettings()->isLegacyGPMode() || m_state.load() == WAITING_FOR_START_GAME)
     {
         // Only poll the STK server if server has been registered.
@@ -648,17 +666,6 @@ void ServerLobby::asynchronousUpdate()
             m_state.load() != REGISTER_SELF_ADDRESS)
             checkIncomingConnectionRequests();
         handlePendingConnection();
-    }
-
-    if (m_server_id_online.load() != 0 &&
-        !getSettings()->isLegacyGPMode() &&
-        StkTime::getMonoTimeMs() > m_last_unsuccess_poll_time &&
-        StkTime::getMonoTimeMs() > m_last_success_poll_time.load() + 30000)
-    {
-        Log::warn("ServerLobby", "Trying auto server recovery.");
-        // For auto server recovery wait 3 seconds for next try
-        m_last_unsuccess_poll_time = StkTime::getMonoTimeMs() + 3000;
-        registerServer(false/*first_time*/);
     }
 
     switch (m_state.load())
@@ -2041,12 +2048,18 @@ void ServerLobby::startSelection(const Event *event)
  */
 void ServerLobby::checkIncomingConnectionRequests()
 {
+    const ServerState state = m_state.load();
+    if (state < WAITING_FOR_START_GAME || state > RESULT_DISPLAY)
+        return;
+
     // First poll every 5 seconds. Return if no polling needs to be done.
     const uint64_t POLL_INTERVAL = 5000;
-    static uint64_t last_poll_time = 0;
-    if (StkTime::getMonoTimeMs() < last_poll_time + POLL_INTERVAL ||
-        StkTime::getMonoTimeMs() > m_last_success_poll_time.load() + 30000)
+    const uint64_t now = StkTime::getMonoTimeMs();
+    if (now < m_last_poll_time + POLL_INTERVAL ||
+        (getSettings()->isLegacyGPMode() &&
+         now > m_last_success_poll_time.load() + 30000))
         return;
+    m_last_poll_time = now;
 
     // Keep the port open, it can be sent to anywhere as we will send to the
     // correct peer later in ConnectToPeer.
@@ -2062,8 +2075,12 @@ void ServerLobby::checkIncomingConnectionRequests()
             STKHost::get()->sendRawPacket(data, *stun_v6);
     }
 
+    // Keep STUN keepalives independent of the pending HTTP requests.
+    // Retain at most one registration or poll request in the HTTP manager.
+    if (!m_server_registering.expired() || !m_server_polling.expired())
+        return;
+
     // Now poll the stk server
-    last_poll_time = StkTime::getMonoTimeMs();
 
     auto request = std::make_shared<PollServerRequest>(
         std::dynamic_pointer_cast<ServerLobby>(shared_from_this()),
@@ -2080,6 +2097,7 @@ void ServerLobby::checkIncomingConnectionRequests()
     std::string current_track = getPlayingTrackIdent();
     if (!current_track.empty())
         request->addParameter("current-track", getPlayingTrackIdent());
+    m_server_polling = request;
     request->queue();
 
 }   // checkIncomingConnectionRequests
